@@ -1,41 +1,10 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
-import json
-import os
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
-
-# Source: LoopedRuntimeConfig default in jasontitus/loopedqwen.
-DEFAULT_LOOPED_QWEN_NUM_PASSES = 3
+from types import SimpleNamespace
 
 _LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
-
-
-def _read_field(obj: object, key: str, default=None):
-    if isinstance(obj, Mapping):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
-
-
-def _resolve_looped_qwen_num_passes(looped: object) -> int:
-    env_passes = os.environ.get("VLLM_LOOPED_NUM_PASSES", "").strip()
-    if env_passes:
-        return int(env_passes)
-    num_passes = _read_field(looped, "num_passes")
-    if num_passes is not None:
-        return int(num_passes)
-    ckpt_path = _read_field(looped, "ckpt_path") or os.environ.get("VLLM_LOOPED_CKPT")
-    if ckpt_path:
-        meta_path = Path(str(ckpt_path)).with_suffix(".json")
-        if meta_path.is_file():
-            with meta_path.open("r", encoding="utf-8") as handle:
-                meta = json.load(handle)
-            meta_cfg = meta.get("loop_config", meta) if isinstance(meta, Mapping) else {}
-            if isinstance(meta_cfg, Mapping) and meta_cfg.get("num_passes") is not None:
-                return int(meta_cfg["num_passes"])
-    return DEFAULT_LOOPED_QWEN_NUM_PASSES
 
 
 class LoopOp(StrEnum):
@@ -69,7 +38,11 @@ class LoopLayout:
             if looped is None:
                 looped = getattr(getattr(model_config, "hf_config", None), "looped_qwen", None)
             if looped is not None:
-                return cls(_resolve_looped_qwen_num_passes(looped), True, True, False)
+                # Resolve exactly the same overrides as the model, including CONTROL_T1.
+                from vllm_rlt.models.looped_qwen_layers import resolve_looped_qwen_config
+
+                cfg = resolve_looped_qwen_config(SimpleNamespace(model_config=model_config))
+                return cls(cfg.num_passes, True, True, False)
         raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
 
 

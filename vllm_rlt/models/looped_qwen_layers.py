@@ -35,8 +35,6 @@ DEFAULT_LOOP_CD_OMEGA = 0.15
 DEFAULT_OUTLIER_RMS_THRESH = 8.0
 # Source: jasontitus/loopedqwen SlicedLoRALinear max zero-padding overhead per fused projection.
 _MAX_FUSED_ZERO_PAD_BYTES = 4 * 1024 * 1024
-# Source: Standard RMSNorm numerical stability epsilon in Qwen / MLX RMSNorm.
-_RMSNORM_EPS = 1e-5
 # Source: Standard FP32 stabilization epsilon for rms_match and LoopCD-Hidden.
 _MATCH_EPS = 1e-6
 
@@ -356,20 +354,6 @@ def outlier_guarded_loopcd_hidden(
     return h_out, {"applied": True, "outlier_count": None}
 
 
-class StandardRMSNorm(nn.Module):
-    """FP32 RMSNorm module matching workspace entry and mixer normalization weights."""
-
-    weight: torch.Tensor
-
-    def __init__(self, hidden: int, eps: float = _RMSNORM_EPS) -> None:
-        super().__init__()
-        self.eps = eps
-        self.register_buffer("weight", torch.ones(hidden, dtype=torch.float32))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps) * self.weight
-
-
 def rms_per_stream(x: torch.Tensor, hc_count: int, eps: float = _MATCH_EPS) -> torch.Tensor:
     """Compute per-(token, HC stream) RMS in FP32 and broadcast across each stream."""
     d = x.shape[-1] // hc_count
@@ -446,204 +430,6 @@ def riccati_damp_step(
     return (h_prev_f + step * scale).to(h_cand.dtype)
 
 
-class PreFoldedWorkspaceEntry(nn.Module):
-    """Anchor-grounded recurrent workspace entry gate for pass ``p >= 1``."""
-
-    entry_a_t: torch.Tensor
-    entry_b_t: torch.Tensor
-    gs_eff: torch.Tensor
-    gm_eff: torch.Tensor
-    rms_flag: torch.Tensor
-
-    def __init__(self, hidden: int, rank: int) -> None:
-        super().__init__()
-        self.norm_s = StandardRMSNorm(hidden, eps=_RMSNORM_EPS)
-        self.norm_a = StandardRMSNorm(hidden, eps=_RMSNORM_EPS)
-        self.register_buffer("entry_a_t", torch.zeros(hidden * 2, rank, dtype=torch.float32))
-        self.register_buffer("entry_b_t", torch.zeros(rank, hidden, dtype=torch.float32))
-        self.register_buffer("gs_eff", torch.zeros(hidden, dtype=torch.float32))
-        self.register_buffer("gm_eff", torch.zeros(hidden, dtype=torch.float32))
-        self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
-
-    @torch.no_grad()
-    def stage_from_ckpt(
-        self,
-        tensors: dict[str, torch.Tensor],
-        *,
-        p_idx: int,
-        rem_idx: int,
-        per_pass: bool,
-        max_slot: int | None = None,
-        delta_rms_match: bool = False,
-    ) -> dict[str, torch.Tensor]:
-        gs = tensors["workspace_entry.g_state_base"].float().clone()
-        gm = tensors["workspace_entry.g_mix_base"].float().clone()
-        if per_pass and "workspace_entry.g_state_pass" in tensors:
-            ns = tensors["workspace_entry.g_state_pass"].shape[0]
-            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
-            gs = (
-                gs
-                + tensors["workspace_entry.g_state_pass"][pi].float()
-                + tensors["workspace_entry.g_state_rem"][ri].float()
-            )
-            gm = (
-                gm
-                + tensors["workspace_entry.g_mix_pass"][pi].float()
-                + tensors["workspace_entry.g_mix_rem"][ri].float()
-            )
-        staged = {
-            "norm_s.weight": tensors["workspace_entry.norm_s.weight"].float(),
-            "norm_a.weight": tensors["workspace_entry.norm_a.weight"].float(),
-            "entry_a_t": tensors["workspace_entry.entry_a"].float().t().contiguous(),
-            "entry_b_t": tensors["workspace_entry.entry_b"].float().t().contiguous(),
-            "gs_eff": torch.tanh(gs),
-            "gm_eff": torch.tanh(gm) if delta_rms_match else gm,
-            "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
-        }
-        return _validate_staged_shapes(self, staged)
-
-    @torch.no_grad()
-    def commit_staged(self, staged: dict[str, torch.Tensor], *, dev: torch.device) -> None:
-        _commit_staged_buffers(self, staged, dev=dev)
-
-    @torch.no_grad()
-    def load_from_ckpt(
-        self,
-        tensors: dict[str, torch.Tensor],
-        *,
-        p_idx: int,
-        rem_idx: int,
-        per_pass: bool,
-        max_slot: int | None = None,
-        delta_rms_match: bool = False,
-    ) -> None:
-        staged = self.stage_from_ckpt(
-            tensors,
-            p_idx=p_idx,
-            rem_idx=rem_idx,
-            per_pass=per_pass,
-            max_slot=max_slot,
-            delta_rms_match=delta_rms_match,
-        )
-        self.commit_staged(staged, dev=self.gs_eff.device)
-
-    def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
-        orig_dtype = anchor.dtype
-        af = anchor.float()
-        sf = s_prev.float()
-        ns = self.norm_s(sf)
-        na = self.norm_a(af)
-        s_hat = rms_match_fp32(ns, af, eps=_MATCH_EPS)
-        delta = (torch.cat([ns, na], dim=-1) @ self.entry_a_t) @ self.entry_b_t
-        delta_matched = rms_match_fp32(delta, af, eps=_MATCH_EPS)
-        delta_eff = delta + self.rms_flag * (delta_matched - delta)
-        out = af + self.gs_eff * (s_hat - af) + self.gm_eff * delta_eff
-        return out.to(orig_dtype)
-
-
-class PreFoldedCrossPassMixer(nn.Module):
-    """Low-rank cross-pass residual mixer for a specific ``(pass p >= 1, core layer i)``."""
-
-    mix_a_t: torch.Tensor
-    mix_b_t: torch.Tensor
-    g_eff: torch.Tensor
-    dk_eff: torch.Tensor
-    rms_flag: torch.Tensor
-
-    def __init__(self, hidden: int, rank: int) -> None:
-        super().__init__()
-        self.norm = StandardRMSNorm(hidden, eps=_RMSNORM_EPS)
-        self.register_buffer("mix_a_t", torch.zeros(hidden, rank, dtype=torch.float32))
-        self.register_buffer("mix_b_t", torch.zeros(rank, hidden, dtype=torch.float32))
-        self.register_buffer("g_eff", torch.zeros(hidden, dtype=torch.float32))
-        self.register_buffer("dk_eff", torch.zeros(hidden, dtype=torch.float32))
-        self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
-
-    @torch.no_grad()
-    def stage_from_ckpt(
-        self,
-        tensors: dict[str, torch.Tensor],
-        *,
-        step_idx: int,
-        p_idx: int,
-        rem_idx: int,
-        per_pass: bool,
-        max_slot: int | None = None,
-        delta_rms_match: bool = False,
-    ) -> dict[str, torch.Tensor]:
-        pfx = f"core_steps.{step_idx}.mixer."
-        if f"{pfx}gamma" not in tensors:
-            hidden = int(self.g_eff.numel())
-            rank = int(self.mix_a_t.shape[1])
-            staged = {
-                "norm.weight": torch.ones(hidden, dtype=torch.float32),
-                "mix_a_t": torch.zeros(hidden, rank, dtype=torch.float32),
-                "mix_b_t": torch.zeros(rank, hidden, dtype=torch.float32),
-                "g_eff": torch.zeros(hidden, dtype=torch.float32),
-                "dk_eff": torch.zeros(hidden, dtype=torch.float32),
-                "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
-            }
-            return _validate_staged_shapes(self, staged)
-
-        g = tensors[f"{pfx}gamma"].float().clone()
-        dk = tensors[f"{pfx}delta_kappa"].float().clone()
-        if per_pass and f"{pfx}gamma_pass" in tensors:
-            ns = tensors[f"{pfx}gamma_pass"].shape[0]
-            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
-            g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
-            dk = (
-                dk
-                + tensors[f"{pfx}dkappa_pass"][pi].float()
-                + tensors[f"{pfx}dkappa_rem"][ri].float()
-            )
-        staged = {
-            "norm.weight": tensors[f"{pfx}norm.weight"].float(),
-            "mix_a_t": tensors[f"{pfx}mix_a"].float().t().contiguous(),
-            "mix_b_t": tensors[f"{pfx}mix_b"].float().t().contiguous(),
-            "g_eff": torch.tanh(g) if delta_rms_match else g,
-            "dk_eff": torch.tanh(dk) if delta_rms_match else dk,
-            "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
-        }
-        return _validate_staged_shapes(self, staged)
-
-    @torch.no_grad()
-    def commit_staged(self, staged: dict[str, torch.Tensor], *, dev: torch.device) -> None:
-        _commit_staged_buffers(self, staged, dev=dev)
-
-    @torch.no_grad()
-    def load_from_ckpt(
-        self,
-        tensors: dict[str, torch.Tensor],
-        *,
-        step_idx: int,
-        p_idx: int,
-        rem_idx: int,
-        per_pass: bool,
-        max_slot: int | None = None,
-        delta_rms_match: bool = False,
-    ) -> None:
-        staged = self.stage_from_ckpt(
-            tensors,
-            step_idx=step_idx,
-            p_idx=p_idx,
-            rem_idx=rem_idx,
-            per_pass=per_pass,
-            max_slot=max_slot,
-            delta_rms_match=delta_rms_match,
-        )
-        self.commit_staged(staged, dev=self.g_eff.device)
-
-    def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
-        orig_dtype = x.dtype
-        u = self.norm(m_prev.float())
-        delta = (u @ self.mix_a_t) @ self.mix_b_t
-        xf = x.float()
-        delta_matched = rms_match_fp32(delta, xf, eps=_MATCH_EPS)
-        delta_eff = delta + self.rms_flag * (delta_matched - delta)
-        out = xf + self.dk_eff * xf + self.g_eff * delta_eff
-        return out.to(orig_dtype)
-
-
 class HCPreFoldedWorkspaceEntry(nn.Module):
     """Multi-stream Hyper-Connection workspace entry gate for Qwen4 pass ``p >= 1``."""
 
@@ -680,7 +466,7 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
     ) -> dict[str, torch.Tensor]:
         gs = tensors["workspace_entry.g_state_base"].float().clone()
         gm = tensors["workspace_entry.g_mix_base"].float().clone()
-        if per_pass and "workspace_entry.g_state_pass" in tensors:
+        if per_pass:
             ns = tensors["workspace_entry.g_state_pass"].shape[0]
             pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
             gs = (
@@ -744,7 +530,6 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         self.register_buffer("g_eff", torch.zeros(hc_hidden, dtype=torch.float32))
         self.register_buffer("dk_eff", torch.zeros(hc_hidden, dtype=torch.float32))
         self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
-        self.has_mixer_slot: bool | None = None
 
     @torch.no_grad()
     def stage_from_ckpt(
@@ -759,22 +544,9 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         delta_rms_match: bool = False,
     ) -> dict[str, torch.Tensor]:
         pfx = f"core_steps.{step_idx}.mixer."
-        self.has_mixer_slot = bool(self.has_mixer_slot) or (f"{pfx}gamma" in tensors)
-        if f"{pfx}gamma" not in tensors:
-            hc_hidden = int(self.g_eff.numel())
-            eff_rank = int(self.mix_a_t.shape[1])
-            staged = {
-                "norm.weight": torch.ones(hc_hidden, dtype=torch.float32),
-                "mix_a_t": torch.zeros(hc_hidden, eff_rank, dtype=torch.float32),
-                "mix_b_t": torch.zeros(eff_rank, hc_hidden, dtype=torch.float32),
-                "g_eff": torch.zeros(hc_hidden, dtype=torch.float32),
-                "dk_eff": torch.zeros(hc_hidden, dtype=torch.float32),
-                "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
-            }
-            return _validate_staged_shapes(self, staged)
         g = tensors[f"{pfx}gamma"].float().clone()
         dk = tensors[f"{pfx}delta_kappa"].float().clone()
-        if per_pass and f"{pfx}gamma_pass" in tensors:
+        if per_pass:
             ns = tensors[f"{pfx}gamma_pass"].shape[0]
             pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
             g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
@@ -1082,7 +854,7 @@ def fold_lora_pair(
     """Load ``(lora_a, lora_b)`` and fold per-pass gating into ``b_eff_t``."""
     ka = f"{key_prefix}.lora_a"
     kb = f"{key_prefix}.lora_b"
-    if ka not in tensors or kb not in tensors:
+    if not any(k.startswith(f"{key_prefix}.") for k in tensors):
         return None
     a = tensors[ka].float()
     b = tensors[kb].float()
@@ -1097,10 +869,9 @@ def fold_lora_pair(
     if per_pass and p_idx is not None and rem_idx is not None:
         kp = f"{key_prefix}.pass_delta"
         kr = f"{key_prefix}.rem_delta"
-        if kp in tensors and kr in tensors:
-            ns = tensors[kp].shape[0]
-            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
-            gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
+        ns = tensors[kp].shape[0]
+        pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
+        gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
 
     b_eff = b * (gate * scale).unsqueeze(0)
     return a.t().to(dtype).contiguous(), b_eff.t().to(dtype).contiguous()
