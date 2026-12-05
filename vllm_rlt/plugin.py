@@ -12,3 +12,19 @@ def register() -> None:
         "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",
     )
     ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
+    ModelRegistry.register_model(
+        "LoopedQwen4ExpForCausalLM",
+        "vllm_rlt.models.looped_qwen4:LoopedQwen4ExpForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "LoopedQwen4ExpForConditionalGeneration",
+        "vllm_rlt.models.looped_qwen4:LoopedQwen4ExpForConditionalGeneration",
+    )
+    ModelRegistry.register_model(
+        "LoopedQwen4MoeForCausalLM",
+        "vllm_rlt.models.looped_qwen4:LoopedQwen4ExpForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "LoopedQwen4MoeForConditionalGeneration",
+        "vllm_rlt.models.looped_qwen4:LoopedQwen4ExpForConditionalGeneration",
+    )
